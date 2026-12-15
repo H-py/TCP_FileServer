@@ -1,0 +1,7 @@
+.vscode
+*.swp
+
+*.log
+
+bin/
+*.o
