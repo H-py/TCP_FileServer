@@ -4,8 +4,9 @@ LDFLAGS := -pthread
 
 BIN := bin
 
-SRV_SRCS := src/server.c src/message.c
-CLI_SRCS := client/client.c src/message.c
+COMMON_SRCS := src/message.c src/transfer.c
+SRV_SRCS := src/server.c $(COMMON_SRCS)
+CLI_SRCS := client/client.c $(COMMON_SRCS)
 
 SRV_OBJS := $(SRV_SRCS:.c=.o)
 CLI_OBJS := $(CLI_SRCS:.c=.o)

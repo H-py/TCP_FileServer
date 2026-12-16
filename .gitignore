@@ -5,3 +5,7 @@
 
 bin/
 *.o
+
+myfile.txt
+storage/
+download/
