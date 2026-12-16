@@ -1,201 +1,77 @@
+#define _GNU_SOURCE
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/epoll.h>
 #include <netinet/in.h>
 #include <inttypes.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <string.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <fcntl.h>
 #include "message.h"
 #include "transfer.h"
+#include "reactor.h"
+
+static volatile sig_atomic_t running = 1;
 
 /*
- * 处理 fd 客户端的上传请求，将可修改的 args 按「字节数 文件名」解析。
- * 校验参数后接收文件到 storage。此函数会把参数中的第一个空格改为零字节。
- * 返回 0 表示处理或错误回复成功，1 表示文件操作失败但连接可用，-1 表示需断开。
+ * 记录进程收到的终止信号，让 epoll 主循环自行退出并回收连接。
+ * 参数是信号编号；返回值无，函数只修改异步信号安全的标志位。
  */
-// PUT 的参数是「字节数 文件名」。只切开第一个空格，保留文件名中的空格。
-static int handle_put(int fd, char *args) {
-    char *name = strchr(args, ' ');
-    if (!name){
-        return send_text(fd, "ERR 缺少文件名");
-    }
-    *name++ = '\0';
-    uint64_t size;
-    if (parse_size(args, &size) < 0 || !valid_name(name)){
-        return send_text(fd, "ERR 文件名无效或大小超出限制");
-    }
-    return receive_file(fd, name, size);
+static void stop_server(int signal_number) {
+    (void)signal_number;
+    running = 0;
 }
 
 /*
- * 处理下载请求，打开 name 文件，先向 fd 发送 SIZE，再分块发送内容。
- * 返回 0 表示处理或错误回复成功，1 表示对端拒绝接收或保存失败，-1 表示需断开。
- * 文件流由本函数关闭，套接字由调用者管理。
+ * 创建 storage 工作目录、监听 TCP 9002 并启动 epoll Reactor。
+ * Ctrl+C 或 SIGTERM 后清理所有连接。正常退出返回 0，启动或运行失败返回 1。
  */
-static int handle_get(int fd, const char *name) {
-    if (!valid_name(name)){
-        return send_text(fd, "ERR 文件名无效");
-    } 
-
-    uint64_t size;
-    FILE *source = open_source(name, &size);
-    if (!source){
-        return send_text(fd, "ERR 文件不存在、不可读或过大");
-    } 
-
-    char reply[64];
-    snprintf(reply, sizeof reply, "SIZE %" PRIu64, size);
-    int rc = send_text(fd, reply);
-    if (rc == 0){
-        rc = send_file(fd, source, size);
-    }
-    fclose(source);
-    return rc;
-}
-
-/*
- * 遍历当前存储目录，向 fd 逐条发送普通文件的名称、字节数和 FILE 类型标记。
- * 隐藏文件、子目录及符号链接会被略过，最后发送 OK 或 ERR 表示列表结束。
- * 回复成功返回 0，网络发送失败返回 -1。
- */
-static int handle_list(int fd) {
-    DIR *dir = opendir(".");
-    if (!dir){
-        return send_text(fd, "ERR 无法打开目录");
-    }
-    int rc;
-    while (1) {
-        errno = 0;
-        struct dirent *entry = readdir(dir);
-        if (!entry) {
-            rc = send_text(fd, errno ? "ERR 读取目录失败" : "OK");
-            break;
-        }
-        const char *name = entry->d_name;
-        struct stat info;
-        // 略过隐藏的临时文件、子目录和符号链接。
-        if (!valid_name(name) || lstat(name, &info) < 0 || !S_ISREG(info.st_mode)){
-            continue;
-        } 
-        char row[MAX_MESSAGE + 1];
-        snprintf(row, sizeof row, "FILE %jd %s", (intmax_t)info.st_size, name);
-        rc = send_text(fd, row);
-        if (rc < 0) break;
-    }
-    closedir(dir);
-    return rc;
-}
-
-/*
- * 校验 name 并删除当前目录中的同名普通文件，向 fd 回复 OK 或 ERR。
- * 返回值表示回复是否发送成功，成功为 0，失败为 -1，删除结果由回复内容说明。
- */
-static int handle_delete(int fd, const char *name) {
-    struct stat info;
-    if (!valid_name(name) || lstat(name, &info) < 0 || !S_ISREG(info.st_mode)){
-        return send_text(fd, "ERR 文件不存在或名称无效");
-    }
-    if (unlink(name) < 0){
-        return send_text(fd, "ERR 删除失败");
-    }
-    return send_text(fd, "OK");
-}
-
-/*
- * 循环读取 fd 客户端的命令，分发给上传、下载、列表和删除处理函数。
- * 普通业务错误后继续接收命令，连接断开或传输异常时返回。
- * 不关闭 fd，由 main 在函数返回后统一关闭。
- */
-static void server_client(int client_fd)
-{
-    char command[MAX_MESSAGE + 1];
-
-    // 内层循环只负责当前客户端，一次收一条，再原样发回。
-    while (1) {
-        int rc = recv_text(client_fd, command);
-        if(rc < 0){
-            break;
-        }
-        if(rc == 0){
-            return;
-        }
-        if(strncmp(command, "PUT ", 4) == 0){
-            rc = handle_put(client_fd, command + 4);
-        }else if(strncmp(command, "GET ", 4) == 0){
-            rc = handle_get(client_fd, command + 4);
-        }else if(strcmp(command, "LIST") == 0){
-            rc = handle_list(client_fd);
-        }else if(strncmp(command, "DELETE ", 7) == 0){
-            rc = handle_delete(client_fd, command + 7);
-        }else{
-            rc = send_text(client_fd, "ERR 未知命令");
-        }
-        if(rc < 0){
-            break;
-        }
-    }
-    fprintf(stderr, "连接异常或文件传输中断\n");
-}
-
-int main(int argc, char const *argv[])
-{
-    (void)argc;
-    (void)argv;
-
-    int dir = open_directory("storage");
-    if(dir < 0 || fchdir(dir) < 0){
-        perror("storage");
-        if(dir > 0){
-            close(dir);
-        }
+int main(void) {
+    struct sigaction action = {0};
+    action.sa_handler = stop_server;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGINT, &action, NULL) < 0 || sigaction(SIGTERM, &action, NULL) < 0) {
+        perror("sigaction");
         return 1;
     }
 
-    int listen_fd, temp_result;
-    struct sockaddr_in socket_addr, client_addr;
-    socket_addr.sin_family = AF_INET;
-    socket_addr.sin_port = htons(PORT);
-    inet_pton(AF_INET, "0.0.0.0", &socket_addr.sin_addr.s_addr);
+    if (mkdir("storage", 0700) < 0 && errno != EEXIST) {
+        perror("mkdir storage");
+        return 1;
+    }
+    int storage = open("storage", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (storage < 0 || fchdir(storage) < 0) {
+        perror("open storage");
+        if (storage >= 0) close(storage);
+        return 1;
+    }
+    close(storage);
 
-    listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if(listen_fd == -1){
-        perror("server socket");
-        exit(EXIT_FAILURE);
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (listener < 0) { perror("socket"); return 1; }
+    int reuse = 1;
+    struct sockaddr_in address = {0};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(PORT);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) < 0 ||
+        bind(listener, (struct sockaddr *)&address, sizeof address) < 0 ||
+        listen(listener, SOMAXCONN) < 0) {
+        perror("listen setup");
+        close(listener);
+        return 1;
     }
 
-    socklen_t sockadrr_len = sizeof(socket_addr);
-    temp_result = bind(listen_fd, (struct sockaddr*)&socket_addr, sockadrr_len);
-    if(temp_result == -1){
-        perror("server bind");
-        close(listen_fd);
-        exit(EXIT_FAILURE);
-    }
-
-    temp_result = listen(listen_fd, 10);
-    if(temp_result == -1){
-        perror("server listen");
-        close(listen_fd);
-        exit(EXIT_FAILURE);
-    }
-
-    socklen_t clientaddr_len = sizeof(client_addr);
-    while(1){
-        int client_fd = accept(listen_fd, (struct sockaddr*)&client_addr, &clientaddr_len);
-        if(client_fd == -1){
-            if(errno == EINTR || errno == ECONNABORTED) continue;
-            perror("accept");
-            close(listen_fd);
-            exit(EXIT_FAILURE);
-        }
-        printf("connect client addr: %s, port: %d\n", inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
-        server_client(client_fd);
-        close(client_fd);
-        printf("disconnect client addr: %s, port: %d\n", inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
-    }
-
-    return 0;
+    printf("Reactor 文件服务监听 127.0.0.1:%d,连接上限 %d\n", PORT, CONNECTION_LIMIT);
+    int result = reactor_run(listener, &running);
+    close(listener);
+    return result < 0 ? 1 : 0;
 }

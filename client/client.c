@@ -158,7 +158,7 @@ int main(int argc, char const *argv[])
 
     server_addr.sin_family = AF_INET;
     server_addr.sin_port = htons(PORT);
-    inet_pton(AF_INET, "0.0.0.0", &server_addr.sin_addr.s_addr);
+    inet_pton(AF_INET, "127.0.0.1", &server_addr.sin_addr.s_addr);
 
     fd = socket(AF_INET, SOCK_STREAM, 0);
     if(fd == -1){

@@ -4,7 +4,7 @@ LDFLAGS := -pthread
 
 BIN := bin
 
-COMMON_SRCS := src/message.c src/transfer.c
+COMMON_SRCS := src/message.c src/transfer.c src/reactor.c src/connection.c
 SRV_SRCS := src/server.c $(COMMON_SRCS)
 CLI_SRCS := client/client.c $(COMMON_SRCS)
 
