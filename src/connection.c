@@ -34,8 +34,9 @@ bool connection_wants_write(const Connection *c) {
  */
 static size_t output_space(Connection *c) {
     if (c->output_start) {
-        if (c->output_length)
+        if (c->output_length){
             memmove(c->output, c->output + c->output_start, c->output_length);
+        }
         c->output_start = 0;
     }
     return OUTPUT_CAPACITY - c->output_start - c->output_length;
@@ -72,7 +73,7 @@ static int queue_text(Connection *c, const char *text) {
  * 持续调用非阻塞 send 发送连接 c 的待发数据，记录部分发送后的剩余位置。
  * 成功发送完或暂时遇到 EAGAIN 时返回 0，连接或发送发生不可恢复错误时返回 -1。
  */
-static int flush_output(Connection *c) {
+int flush_output(Connection *c) {
     while (c->output_length) {
         ssize_t n = send(c->fd, c->output + c->output_start, c->output_length, MSG_NOSIGNAL);
         if (n < 0) {
@@ -80,7 +81,9 @@ static int flush_output(Connection *c) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
             return -1;
         }
-        if (n == 0) return -1;
+        if (n == 0) {
+            return -1;
+        }
         c->output_start += (size_t)n;
         c->output_length -= (size_t)n;
     }
@@ -193,16 +196,24 @@ static int start_upload(Connection *c, unsigned char *payload, size_t length) {
  * payload/length 是 GET 命令正文；错误通过 ERR 回复，成功返回 0。
  */
 static int start_download(Connection *c, const unsigned char *payload, size_t length) {
-    if (length <= 4 || memchr(payload, '\0', length)) return queue_text(c, "ERR 下载命令无效");
+    if (length <= 4 || memchr(payload, '\0', length)) {
+        return queue_text(c, "ERR 下载命令无效");
+    }
     char name[MAX_FILE_NAME + 1];
     size_t name_length = length - 4;
-    if (name_length > MAX_FILE_NAME) return queue_text(c, "ERR 文件名无效");
+    if (name_length > MAX_FILE_NAME) {
+        return queue_text(c, "ERR 文件名无效");
+    }
     memcpy(name, payload + 4, name_length);
     name[name_length] = '\0';
-    if (!valid_name(name)) return queue_text(c, "ERR 文件名无效");
+    if (!valid_name(name)) {
+        return queue_text(c, "ERR 文件名无效");
+    }
 
     int fd = open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return queue_text(c, "ERR 文件不存在或不可读");
+    if (fd < 0) {
+        return queue_text(c, "ERR 文件不存在或不可读");
+    }
     struct stat info;
     if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || info.st_size < 0 ||
         (uint64_t)info.st_size > MAX_FILE_SIZE) {
@@ -389,15 +400,12 @@ static int process_input(Connection *c) {
 }
 
 /*
- * 非阻塞读取连接 c 的可用数据，处理半包并在预算范围内避免独占事件循环。
+ * Reactor 只收字节，最多填满一个输入缓冲区，不再调用文件业务。
  * 正常读取、暂时无数据或检测到对端关闭返回 0（关闭状态写入 c）；错误返回 -1。
  */
 int read_input(Connection *c) {
-    size_t budget = IO_BUDGET;
-    while (budget && c->input_length < INPUT_CAPACITY &&
-           output_space(c) >= MAX_FRAME_SIZE) {
+    while (connection_wants_read(c)) {
         size_t available = INPUT_CAPACITY - c->input_length;
-        if (available > budget) available = budget;
         ssize_t n = recv(c->fd, c->input + c->input_length, available, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -409,34 +417,39 @@ int read_input(Connection *c) {
             break;
         }
         c->input_length += (size_t)n;
-        budget -= (size_t)n;
-        if (process_input(c) < 0) return -1;
     }
-    return process_input(c);
+    return 0;
 }
 
-/*
- * 在有限预算内生成下载块或目录项，再尽可能发送输出并处理缓冲中的请求。
- * c 是目标连接；成功或遇到暂时背压返回 0，文件、协议或 socket 错误返回 -1。
- */
-int service_connection(Connection *c) {
+
+// 半包留给下一次可读事件。超长头交给 process_input 立即判错。
+bool connection_needs_work(const Connection *c) {
+    if (OUTPUT_CAPACITY - c->output_length < MAX_FRAME_SIZE) {
+        return false;
+    }
+    if (c->state == CONN_GET_SEND || c->state == CONN_LIST) {
+        return true;
+    }
+    uint32_t header;
+    if (c->input_length < sizeof header) {
+        return false;
+    }
+    memcpy(&header, c->input, sizeof header);
+    size_t size = ntohl(header);
+    return size > MAX_MESSAGE || c->input_length >= sizeof header + size;
+}
+
+// 工作线程处理完整帧，最多推进 16 次下载或目录遍历，不操作 socket。
+void connection_work(void *arg) {
+    Connection *c = arg;
+    c->job_result = process_input(c);
+    if (c->job_result < 0) return;
     for (int i = 0; i < 16; i++) {
         int progress = pump_output(c);
-        if (progress < 0) return -1;
+        if (progress < 0) {
+            c->job_result = -1;
+            return;
+        }
         if (progress == 0) break;
     }
-    if (flush_output(c) < 0) return -1;
-    if (process_input(c) < 0) return -1;
-
-    // 输出空间刚释放时，继续推进少量工作；余下部分由下一次 EPOLLOUT 事件处理。
-    for (int i = 0; i < 4; i++) {
-        int progress = pump_output(c);
-        if (progress < 0) return -1;
-        if (progress == 0) break;
-    }
-    if (flush_output(c) < 0) return -1;
-
-    if (c->peer_eof && c->state != CONN_IDLE && c->state != CONN_LIST) return -1;
-    if (c->peer_eof && c->state == CONN_IDLE && c->output_length == 0) return -1;
-    return 0;
 }

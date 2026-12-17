@@ -11,6 +11,7 @@
 #include <inttypes.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/signalfd.h>
 #include <string.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -19,15 +20,19 @@
 #include "transfer.h"
 #include "reactor.h"
 
-static volatile sig_atomic_t running = 1;
 
-/*
- * 记录进程收到的终止信号，让 epoll 主循环自行退出并回收连接。
- * 参数是信号编号；返回值无，函数只修改异步信号安全的标志位。
- */
-static void stop_server(int signal_number) {
-    (void)signal_number;
-    running = 0;
+
+// 创建线程前屏蔽退出信号，工作线程会继承屏蔽集。
+// 由 Reactor 监听 signalfd，避免信号落在工作线程时主循环仍睡在 epoll_wait 中。
+static int create_signal_fd(void) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGINT);
+    sigaddset(&mask, SIGTERM);
+    if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0) {
+        return -1;
+    }
+    return signalfd(-1, &mask, SFD_NONBLOCK | SFD_CLOEXEC);
 }
 
 /*
@@ -35,13 +40,6 @@ static void stop_server(int signal_number) {
  * Ctrl+C 或 SIGTERM 后清理所有连接。正常退出返回 0，启动或运行失败返回 1。
  */
 int main(void) {
-    struct sigaction action = {0};
-    action.sa_handler = stop_server;
-    sigemptyset(&action.sa_mask);
-    if (sigaction(SIGINT, &action, NULL) < 0 || sigaction(SIGTERM, &action, NULL) < 0) {
-        perror("sigaction");
-        return 1;
-    }
 
     if (mkdir("storage", 0700) < 0 && errno != EEXIST) {
         perror("mkdir storage");
@@ -56,7 +54,10 @@ int main(void) {
     close(storage);
 
     int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-    if (listener < 0) { perror("socket"); return 1; }
+    if (listener < 0) { 
+        perror("socket"); 
+        return 1; 
+    }
     int reuse = 1;
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;
@@ -70,8 +71,15 @@ int main(void) {
         return 1;
     }
 
+    int signal_fd = create_signal_fd();
+    if (signal_fd < 0) {
+        perror("create_signal_fd");
+        close(listener);
+        return 1;
+    }
+
     printf("Reactor 文件服务监听 127.0.0.1:%d,连接上限 %d\n", PORT, CONNECTION_LIMIT);
-    int result = reactor_run(listener, &running);
+    int result = reactor_run(listener, signal_fd);
     close(listener);
     return result < 0 ? 1 : 0;
 }

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "reactor.h"
 #include "connection.h"
+#include "threadpool.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 typedef struct {
     int epoll_fd;
     int listen_fd;
+    Pool pool;
     unsigned connection_count;
     Connection *connections;
 } Reactor;
@@ -88,6 +90,7 @@ static void accept_connections(Reactor *r) {
         c->fd = fd;
         c->peer = peer;
         c->state = CONN_IDLE;
+        c->job = (Job){.run = connection_work, .arg = c};
         // 注册成功才计入在线连接，避免注册失败时误报一次断开。
         struct epoll_event event = {.events = EPOLLIN | EPOLLRDHUP, .data.ptr = c};
         if (epoll_ctl(r->epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
@@ -105,60 +108,109 @@ static void accept_connections(Reactor *r) {
     }
 }
 
+// 仅在 Reactor 持有连接时调用。先发送已有回复，再决定是否交给线程池。
+static void advance_connection(Reactor *r, Connection *c) 
+{
+    if (c->job_result < 0 || flush_output(c) < 0) {
+        remove_connection(r, c);
+        return;
+    }
+    if (connection_needs_work(c)) {
+        // 此时 EPOLLONESHOT 已暂停通知。从提交到收回期间不能再读写或释放该连接。
+        pool_submit(&r->pool, &c->job);
+        return;
+    }
+    // 对端不再发送时仍要把已生成的回复发完，半包和未完成上传由清理函数回收。
+    if ((c->peer_eof && !c->output_length) || update_interest(r, c) < 0) {
+        remove_connection(r, c);
+    }
+}
+
+// 一次 eventfd 唤醒可能对应多个任务。先保存 next，再复用或释放任务。
+static void collect_results(Reactor *r) 
+{
+    Job *job = pool_collect(&r->pool);
+    while (job) {
+        Job *next = job->next;
+        advance_connection(r, job->arg);
+        job = next;
+    }
+}
+
+// 将常驻事件源注册到 epoll，tag 用于区分监听、完成通知和退出信号。
+static int watch_source(Reactor *r, int fd, void *tag) 
+{
+    struct epoll_event event = {.events = EPOLLIN, .data.ptr = tag};
+    return epoll_ctl(r->epoll_fd, EPOLL_CTL_ADD, fd, &event);
+}
+
 /*
  * 运行 Reactor 主循环，分发监听 socket 和客户端 socket 的可读、可写事件。
  * r 包含 epoll 和连接表；收到停止信号后返回 0，系统调用失败返回 -1。
  */
-static int reactor_loop(Reactor *r, const volatile sig_atomic_t *running) {
+static int reactor_loop(Reactor *r, int signal_fd) {
+     if (watch_source(r, r->listen_fd, r) < 0 ||
+        watch_source(r, r->pool.notify, &r->pool) < 0 ||
+        watch_source(r, signal_fd, &signal_fd) < 0) {
+            return -1;
+        }
     struct epoll_event events[EVENT_BATCH];
-    while (*running) {
+    for (;;) {
         int count = epoll_wait(r->epoll_fd, events, EVENT_BATCH, -1);
         if (count < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
         for (int i = 0; i < count; i++) {
-            if (events[i].data.ptr == r) {
+            void *tag = events[i].data.ptr;
+            if(tag == &signal_fd) {
+                return 0;
+            }
+            if (tag == &r->pool) {
+                collect_results(r);
+                continue;
+            }
+            if (tag == r) {
                 accept_connections(r);
                 continue;
             }
-            Connection *c = events[i].data.ptr;
+            Connection *c = tag;
             uint32_t flags = events[i].events;
             int failed = (flags & EPOLLERR) != 0;
             if (!failed && (flags & (EPOLLIN | EPOLLRDHUP | EPOLLHUP))) {
                 failed = read_input(c) < 0;
             }
-            // 读事件也可能生成 READY 等回复，同一轮只推进一次发送。
-            if (!failed && (flags & (EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLHUP))) {
-                failed = service_connection(c) < 0;
-            }
-            if (!failed && update_interest(r, c) < 0) {
-                failed = 1;
-            }
             if (failed) {
                 remove_connection(r, c);
-            } 
-        }
+            } else {
+                advance_connection(r, c);
+            }
+        }   
     }
     return 0;
 }
 
 // 创建 epoll、注册监听套接字并运行事件循环。退出时统一回收客户端和 epoll。
-int reactor_run(int listener, const volatile sig_atomic_t *running) {
+int reactor_run(int listener, int signal_fd) {
     Reactor reactor = {.epoll_fd = epoll_create1(EPOLL_CLOEXEC), .listen_fd = listener};
     if (reactor.epoll_fd < 0) {
         perror("epoll_create1");
         return -1;
     }
-    struct epoll_event event = {.events = EPOLLIN, .data.ptr = &reactor};
-    if (epoll_ctl(reactor.epoll_fd, EPOLL_CTL_ADD, listener, &event) < 0) {
-        perror("epoll_ctl add listener");
+
+    if (pool_start(&reactor.pool, WORKER_COUNT) < 0) {
+        perror("pool_start");
         close(reactor.epoll_fd);
         return -1;
     }
+    
+    printf("线程池启动，工作线程数=%u\n", reactor.pool.count);
+    fflush(stdout);
 
-    int result = reactor_loop(&reactor, running);
-    if (result < 0) perror("epoll_wait");
+    int result = reactor_loop(&reactor, signal_fd);
+    if (result < 0) {
+        perror("reactor_loop");
+    }
     while (reactor.connections) {
         remove_connection(&reactor, reactor.connections);
     }
